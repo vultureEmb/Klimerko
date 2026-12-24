@@ -6,7 +6,7 @@
 
 See live data from all Klimerko devices: [Klimerko.org](https://klimerko.org)
 
-This is an affordable DIY air quality station that measures [Particulate Matter](https://www.epa.gov/pm-pollution/particulate-matter-pm-basics) concentration as well as Temperature, Humidity and Pressure.  
+This is an affordable DIY air quality station that measures [Particulate Matter](https://www.epa.gov/pm-pollution/particulate-matter-pm-basics) concentration as well as Temperature, Humidity and Pressure (obtained from a public weather API for the device location).  
 It publishes data to your [AllThingsTalk Maker Cloud](https://www.allthingstalk.com/maker) (free) where you're able to visualize data, see it historically and control the device.   
 Continue reading to find out how to build your own, or watch the video below that covers the process.
   
@@ -25,13 +25,12 @@ This guide is in chronological order, so try not to skip through parts if you're
   * [Tools Required](#tools-required)
   * [3D Case Preparation](#3d-case-preparation)
   * [PMS7003 Sensor Preparation](#pms7003-sensor-preparation)
-  * [BME280 Sensor Preparation](#bme280-sensor-preparation)
   * [NodeMCU Preparation](#nodemcu-preparation)
 * [Cloud Platform (1/2)](#cloud-platform-12)
 * [Software](#software)
   * [Installing ESP8266 Support](#installing-esp8266-support)
   * [Uploading Firmware](#uploading-firmware)
-  * [Configuring Klimerko Credentials and Temperature Offset](#configuring-klimerko-credentials-and-temperature-offset)
+  * [Configuring Klimerko Credentials and Location](#configuring-klimerko-credentials-and-location)
 * [Cloud Platform (2/2)](#cloud-platform-22)
   * [Configure Device](#configure-device)
   * [Share Data](#share-data)
@@ -70,12 +69,6 @@ You can search for these components on [eBay](https://ebay.com), [Banggood](http
   Get the one with a connector and a bridge board.  
   Should look exactly like this:  
   <img width="270" height="200" src="extras/pms7003-module-example.png">
-
-- **Bosch BME280 Temperature/Humidity/Pressure Sensor**  
-  Make sure to get the BM**E**280 and ***not*** the cheaper BM**P**280.  
-  There are variants with 6 pins, and if you find them to be cheaper than the ones with 4 pins (as shown below), you can buy that as well - you just won't use additional 2 pins.  
-  It should look exactly like this:  
-  <img width="200" height="150" src="extras/bme280-module-example.jpg">
 
 - USB Power adapter (5V, minimum 250mA/0.25A)
 - MicroUSB Cable
@@ -140,18 +133,6 @@ These are the wires to pull (marked red):
 - Route the wires through the circular hole in the components base of the 3D case so it reaches the other side of the base.
 
 
-## BME280 Sensor Preparation
-- Take the 4 wires you have prepared (not to be confused with the PMS7003 wires) and strip (remove insulation) ~2mm from each end of each wire so that you have 4 wires with all ends stripped.
-- Solder those 4 wires to pins **SDA**, **SCL**, **GND**, **VCC/VIN** on the BME280.  
-  **If you have a 6-pin version of BME280, the CSB and SDO pins simply aren't used.**
-- Make sure the PMS7003 Sensor is seated properly (because BME280 goes above it), and only then proceed to the next step.
-- Mount the BME280 sensor in place by screwing it to the hole in the upper right side of the 3D case (above the PMS7003).
-- Route the wires through the circular hole in the components base of the 3D case so it reaches the other side of the base.
-
-You have now completed the setup of the sensor side of the components base.
-Next up, the NodeMCU side.
-
-
 ## NodeMCU Preparation
 
 You should now have 8 wires coming through the circular hole leading to the NodeMCU side of the 3D case.
@@ -168,10 +149,6 @@ You should now have 8 wires coming through the circular hole leading to the Node
 | PMS7003 | GND         | GND (Any GND pin works) |
 | PMS7003 | RX          | D6                      |
 | PMS7003 | TX          | D5                      |
-| BME280  | VCC/VIN     | 3v3 (Any 3v3 pin works) |
-| BME280  | GND         | GND (Any GND pin works) |
-| BME280  | SCL         | D1                      |
-| BME280  | SDA         | D2                      |
 
 > You have now finished all steps that require soldering.
 
@@ -232,7 +209,7 @@ Your NodeMCU's "brain" is empty at the moment. Let's teach it what it needs to d
   - If you're running **MacOS**, choose */dev/cu.SLAB_USBtoUART*
 - Go to “Sketch” > “Upload” and wait for the firmware to be uploaded to your Klimerko device
 
-## Configuring Klimerko Credentials and Temperature Offset
+## Configuring Klimerko Credentials and Location
 > Since Klimerko Firmware version 2.0.0, the process of entering WiFi & Platform credentials has been immensely simplified by introducing WiFi Configuration Mode, a feature where Klimerko itself becomes a WiFi Access Point to which you can connect to using your computer or smartphone and then configure the credentials using a simple web interface that opens up automatically once you're connected to your Klimerko.  
 
 You need tell your Klimerko which credentials to use to connect to the platform and to which WiFi to connect to: 
@@ -248,8 +225,8 @@ You need tell your Klimerko which credentials to use to connect to the platform 
   > NodeMCU only supports 2.4GHz, so make sure the network you're trying to connect your Klimerko to **is not** a 5GHz network.
 - Select your WiFi network from the list (or manually enter WiFi network name if you're not in range of the network you plan to use your Klimerko on), enter your WiFi Password and copy/paste the AllThingsTalk Device ID and Device Token that you noted in previous step ([Cloud Platform Credentials](#cloud-platform-12))
   > If you are updating your credentials, it is possible to only update some of them by leaving other fields empty. The empty fields will not overwrite the values stored in memory when saving.
-- You can set a custom **Temperature Offset** if you wish. This will affect temperature readings from the device and humidity readings will be compensated for the temperature offset as well.
-  > Configurable Temperature Offset has been introduced in Firmware Version 2.1.0. The default offset is `-4°C`. Decimals, negative and positive values are supported (e.g. `-1.2`, `3.58`, `+3.58`, `-7.43`). Positive values can be set with or without the `+` prefix. The maximum positive offset is 25°C, and maximum negative is -25°C. If you wish to use the default value, simply leave the **Temperature Offset** field as it is. As opposed to WiFi Credentials and AllThingsTalk Credentials, the Temperature Offset field always displays the currently used value.
+- Enter your device's **Latitude** and **Longitude** (e.g. `44.8125` and `20.4612`). Klimerko uses them to fetch the current temperature, humidity and pressure from the public [Open-Meteo](https://open-meteo.com) API (no BME280 sensor needed). These values are used to correct PM readings (humidity particle growth and temperature/pressure normalization) and are published as "Temperature", "Humidity" and "Pressure" assets.
+  > Decimal degrees, negative values supported. Latitude: -90 to 90, Longitude: -180 to 180. Fields always display the currently used values.
 - Click ***"Save"***. 
 - Klimerko has now automatically shut down the WiFi Configuration Mode (the blue LED stops shining constantly) and your computer/smartphone will disconnect from "KLIMERKO-XXX" network. The WiFi Configuration Portal will automatically close on your computer/smartphone only if it was automatically opened. Otherwise, you'll need to close the browser tab.
 - Your Klimerko will now attempt to connect to WiFi and AllThingsTalk, indicated by slow blinking of the LED light.
@@ -430,20 +407,20 @@ If your device won't connect to WiFi or AllThingsTalk (blue LED on NodeMCU const
 If your device is connected, but some assets are not being updated (or only "Interval", "WiFi Signal" and "Firmware Version" assets are being updated):
   - This means one or both of your sensors aren't connected.
   - If assets "PM1", "PM2.5", "PM10" and "Air Quality" aren't being updated, your PMS7003 sensor isn't connected properly.
-  - If assets "Temperature", "Humidity" and "Pressure" aren't being updated, your BME280 sensor isn't connected properly.
+  - If assets "Temperature", "Humidity" and "Pressure" aren't being updated, check that Latitude/Longitude are set and that Klimerko has internet access.
   - [Check your wiring](#hardware-assembly) to make sure everything is connected properly.
-  - Make sure that there's no solder between any two pins on the board (either the NodeMCU or the BME280 sensor). If this is the case, it is causing a short-circuit and could break the device.
+  - Make sure that there's no solder between any two pins on the board (either the NodeMCU or the PMS7003 sensor). If this is the case, it is causing a short-circuit and could break the device.
   - Make sure that you haven't removed too much insulation from the wires. In this case, one wire could be touching another wire with the exposed part, causing a short-circuit. If that's the case, de-solder the wire, cut it shorter (only 2mm or less should be exposed before soldering) and solder it back.
 
 ## Klimerko won't turn on
   - The NodeMCU has a blue LED right above the small shiny metallic box. That LED blinks for a brief moment right when you plug the device into power. If yours doesn't blink when you plug it in, check the USB cable (and try another one if you have it). If that makes no difference, check the power supply (the adapter).
-  - Make sure that there's no solder between any two pins on the board (either the NodeMCU or the BME280 sensor). If this is the case, it is causing a short-circuit and could break the device. 
+  - Make sure that there's no solder between any two pins on the board (either the NodeMCU or the PMS7003 sensor). If this is the case, it is causing a short-circuit and could break the device. 
   - Make sure that you haven't removed too much insulation from the wires. In this case, one wire could be touching another wire with the exposed part, causing a short-circuit. If that's the case, de-solder the wire, cut it shorter (so only 2mm or less is exposed) and solder it back.
 
 ## Factory Reset your Klimerko
   - Press and hold the ***FLASH*** button on the NodeMCU board for at least 15 seconds.
   - The blue LED should flash rapidly for 2 seconds and then stay on.
-  - Your Klimerko has now deleted all credentials and temperature offset data from itself and will restart shortly.
+  - Your Klimerko has now deleted all credentials and location data from itself and will restart shortly.
   - Once the LED turns off, Klimerko has been restarted.
   - The LED will now blink slowly, indicating it's trying to connect to WiFi and AllThingsTalk (but it can't, since there's no credentials)
-  - You can now follow [Configuring Klimerko Credentials and Temperature Offset](#configuring-klimerko-credentials-and-temperature-offset) again.
+  - You can now follow [Configuring Klimerko Credentials and Location](#configuring-klimerko-credentials-and-location) again.

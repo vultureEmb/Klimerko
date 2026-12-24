@@ -17,15 +17,14 @@
  *  Excellent (0-20), Good (21-40), Acceptable (41-50), Polluted (51-100), Very Polluted (Over 100)
  */
 
-#include "src/AdafruitBME280/Adafruit_Sensor.h"
-#include "src/AdafruitBME280/Adafruit_BME280.h"
 #include "src/pmsLibrary/PMS.h"
 #include "src/movingAvg/movingAvg.h"
 #include "src/WiFiManager/WiFiManager.h"
 #include "src/PubSubClient/PubSubClient.h"
 #include "src/ArduinoJson-v6.18.5.h"
 #include <SoftwareSerial.h>
-#include <Wire.h>
+#include <ESP8266HTTPClient.h>
+#include <WiFiClientSecure.h>
 #include <EEPROM.h>
 
 #define BUTTON_PIN     0
@@ -63,7 +62,6 @@ char*          PM2_5_ASSET             = "pm2-5";
 char*          PM10_ASSET              = "pm10";
 char*          AQ_ASSET                = "air-quality";
 char*          TEMPERATURE_ASSET       = "temperature";
-char*          TEMP_OFFSET_ASSET       = "temperature-offset";
 char*          HUMIDITY_ASSET          = "humidity";
 char*          PRESSURE_ASSET          = "pressure";
 char*          INTERVAL_ASSET          = "interval";
@@ -103,15 +101,19 @@ bool           pmsWoken                = false;
 const char     *airQuality, *airQualityRaw;
 int            avgPM1, avgPM25, avgPM10;
 
-// -------------------------- BME280 -----------------------------------------------------
-bool           bmeSensorOnline                = true;
-int            bmeSensorRetry                 = 0;
-float          bmeTemperatureOffset           = -4;   // Default temperature offset
-char           bmeTemperatureOffsetChar[8];           // Used for WiFi Configuration Portal and memory
-const char     bmeTemperatureOffsetDefault[8] = "-4"; // Used for WiFi Configuration Portal and memory
-const int      bmeTemperatureOffsetMax        = 25;
-const int      bmeTemperatureOffsetMin        = -25;
-float          avgTemperature, avgHumidity, avgPressure;
+// -------------------------- WEATHER (Open-Meteo API) ------------------------------------
+// Temperature, humidity and pressure come from a public weather API for the device's coordinates
+// and are used to correct PM readings (humidity growth of particles, temperature/pressure normalization).
+const char*    WEATHER_HOST            = "api.open-meteo.com";
+const uint32_t weatherRefreshInterval  = 600000; // [MILLISECONDS] How often to refresh weather data (10 minutes)
+bool           weatherAvailable        = false;
+unsigned long  weatherLastAttempt      = 0;
+bool           weatherAttempted        = false;
+float          locationLatitude        = NAN;
+float          locationLongitude       = NAN;
+char           locationLatitudeChar[12];              // Used for WiFi Configuration Portal and memory
+char           locationLongitudeChar[12];             // Used for WiFi Configuration Portal and memory
+float          weatherTemperature, weatherHumidity, weatherPressure;
 
 // -------------------------- MEMORY -----------------------------------------------------
 const uint16_t EEPROM_attStartAddress  = 0;
@@ -121,7 +123,8 @@ const uint16_t EEPROMsize              = 256;
 WiFiManager wm;
 WiFiManagerParameter portalDeviceID("device_id", "AllThingsTalk Device ID", deviceId, 32);
 WiFiManagerParameter portalDeviceToken("device_token", "AllThingsTalk Device Token", deviceToken, 64);
-WiFiManagerParameter portalTemperatureOffset("temperature_offset", "Temperature Offset", bmeTemperatureOffsetChar, 8);
+WiFiManagerParameter portalLatitude("latitude", "Latitude (e.g. 44.8125)", locationLatitudeChar, 12);
+WiFiManagerParameter portalLongitude("longitude", "Longitude (e.g. 20.4612)", locationLongitudeChar, 12);
 WiFiManagerParameter portalDisplayFirmwareVersion(firmwareVersionPortal);
 WiFiManagerParameter portalDisplayCredits("Firmware Designed and Developed by Vanja Stanic");
 WiFiClient networkClient;
@@ -129,13 +132,9 @@ PubSubClient mqtt(networkClient);
 SoftwareSerial pmsSerial(pmsTX, pmsRX);
 PMS pms(pmsSerial);
 PMS::DATA data;
-Adafruit_BME280 bme;
 movingAvg pm1(sensorAverageSamples);
 movingAvg pm25(sensorAverageSamples);
 movingAvg pm10(sensorAverageSamples);
-movingAvg temp(sensorAverageSamples);
-movingAvg hum(sensorAverageSamples);
-movingAvg pres(sensorAverageSamples);
 
 void sensorLoop() { // Reads and publishes sensor data and wakes up pms sensor in predefined intervals
   // Check if it's time to wake up PMS7003
@@ -174,8 +173,8 @@ void sensorLoop() { // Reads and publishes sensor data and wakes up pms sensor i
 
 void readSensorData() {
   Serial.println("------------------------------DATA------------------------------");
+  readWeather();
   readPMS();
-  readBME();
   Serial.println("----------------------------------------------------------------");
   if (!pmsNoSleep && pmsSensorOnline) {
     Serial.print("[PMS] Air Quality Sensor will sleep until ");
@@ -200,15 +199,15 @@ void publishSensorData() {
   } else {
     Serial.println("[DATA] Won't send Air Quality Sensor (PMS7003) data because it seems to be offline.");
   }
-  if (bmeSensorOnline) {
+  if (weatherAvailable) {
     JsonObject temperatureJson = doc.createNestedObject(TEMPERATURE_ASSET);
-    temperatureJson["value"] = avgTemperature;
+    temperatureJson["value"] = weatherTemperature;
     JsonObject humidityJson = doc.createNestedObject(HUMIDITY_ASSET);
-    humidityJson["value"] = avgHumidity;
+    humidityJson["value"] = weatherHumidity;
     JsonObject pressureJson = doc.createNestedObject(PRESSURE_ASSET);
-    pressureJson["value"] = avgPressure;
+    pressureJson["value"] = weatherPressure;
   } else {
-    Serial.println("[DATA] Won't send Temperature/Humidity/Pressure Sensor (BME280) data because it seems to be offline.");
+    Serial.println("[DATA] Won't send Temperature/Humidity/Pressure because weather data is not available.");
   }
   JsonObject firmwareJson = doc.createNestedObject(FIRMWARE_ASSET);
   firmwareJson["value"] = firmwareVersion;
@@ -228,9 +227,10 @@ void readPMS() { // Function that reads data from the PMS7003
   pms.requestRead(); // Now get the real data
   
   if (pms.readUntil(data)) {
-    int PM1 = data.PM_AE_UG_1_0;
-    int PM2_5 = data.PM_AE_UG_2_5;
-    int PM10 = data.PM_AE_UG_10_0;
+    float correction = pmCorrectionFactor();
+    int PM1 = round(data.PM_AE_UG_1_0 * correction);
+    int PM2_5 = round(data.PM_AE_UG_2_5 * correction);
+    int PM10 = round(data.PM_AE_UG_10_0 * correction);
 
     avgPM1 = pm1.reading(PM1);
     avgPM25 = pm25.reading(PM2_5);
@@ -270,6 +270,8 @@ void readPMS() { // Function that reads data from the PMS7003
     Serial.print(" (Average: ");
     Serial.print(airQuality);
     Serial.println(")");
+    Serial.print("PM correction:  x");
+    Serial.println(correction);
     Serial.print("PM 1:          ");
     Serial.print(PM1);
     Serial.print(" µg/m³ (Average: ");
@@ -310,65 +312,69 @@ void readPMS() { // Function that reads data from the PMS7003
   }
 }
 
-void readBME() { // Function for reading data from the BME280 Sensor
-  float temperatureRaw = bme.readTemperature();
-  float temperature    = temperatureRaw + bmeTemperatureOffset;
-  float humidityRaw    = bme.readHumidity();
-  float humidity       = humidityRaw * exp(243.12 * 17.62 * (temperatureRaw - temperature) / (243.12 + temperatureRaw) / (243.12 + temperature)); // Compensates the RH in accordance to temperature offset so the RH isn't wrong when the temp is offset
-  float pressure       = bme.readPressure() / 100.0F;
-
-  if (temperatureRaw > -100 && temperatureRaw < 150 && humidity >= 0 && humidity <= 100) {
-    avgTemperature = temp.reading(temperature*100);
-    avgTemperature = avgTemperature/100;
-    avgHumidity    = hum.reading(humidity*100);
-    avgHumidity    = avgHumidity/100;
-    avgPressure    = pres.reading(pressure*100);
-    avgPressure    = avgPressure/100;
-
-    Serial.print("Temperature:   ");
-    Serial.print(temperature);
-    Serial.print("°C (Average: ");
-    Serial.print(avgTemperature);
-    Serial.print(", Raw: ");
-    Serial.print(temperatureRaw);
-    Serial.print(", Offset: ");
-    Serial.print(bmeTemperatureOffset);
-    Serial.println(")");
-    Serial.print("Humidity:      ");
-    Serial.print(humidity);
-    Serial.print(" % (Average: ");
-    Serial.print(avgHumidity);
-    Serial.print(", Raw: ");
-    Serial.print(humidityRaw);
-    Serial.println(")");
-    Serial.print("Pressure:      ");
-    Serial.print(pressure);
-    Serial.print(" mbar (Average: ");
-    Serial.print(avgPressure);
-    Serial.println(")");
-
-    bmeSensorRetry = 0;
-    if (!bmeSensorOnline) {
-      bmeSensorOnline = true;
-      Serial.println("[BME] Temperature/Humidity/Pressure Sensor (BME280) is back online!");
+void readWeather() { // Fetches temperature, humidity and pressure for the configured coordinates from Open-Meteo
+  if (isnan(locationLatitude) || isnan(locationLongitude)) {
+    if (!weatherAttempted) {
+      Serial.println("[WEATHER] Latitude/Longitude not set. Set them in WiFi Configuration Portal to enable weather correction.");
+      weatherAttempted = true;
     }
-  } else {
-    if (bmeSensorOnline) {
-      Serial.println("[BME] Temperature/Humidity/Pressure Sensor (BME280) returned no data this time.");
-      bmeSensorRetry++;
-      if (bmeSensorRetry > sensorRetriesUntilConsideredOffline) {
-        bmeSensorOnline = false;
-        Serial.println("[BME] Temperature/Humidity/Pressure Sensor (BME280) seems to be offline!");
-        temp.reset();
-        hum.reset();
-        pres.reset();
-        initBME();
+    return;
+  }
+  if (wifiConnectionLost) return;
+  if (weatherAttempted && millis() - weatherLastAttempt < weatherRefreshInterval) return;
+  weatherAttempted = true;
+  weatherLastAttempt = millis();
+
+  char url[256];
+  snprintf(url, sizeof url, "https://%s/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m,relative_humidity_2m,surface_pressure", WEATHER_HOST, locationLatitude, locationLongitude);
+  BearSSL::WiFiClientSecure client;
+  client.setInsecure(); // Public, non-sensitive data
+  client.setTimeout(8000);
+  HTTPClient http;
+  if (http.begin(client, url)) {
+    int code = http.GET();
+    if (code == HTTP_CODE_OK) {
+      StaticJsonDocument<128> filter;
+      filter["current"]["temperature_2m"] = true;
+      filter["current"]["relative_humidity_2m"] = true;
+      filter["current"]["surface_pressure"] = true;
+      StaticJsonDocument<256> doc;
+      DeserializationError err = deserializeJson(doc, http.getString(), DeserializationOption::Filter(filter));
+      JsonObject current = doc["current"];
+      if (!err && current.containsKey("temperature_2m") && current.containsKey("relative_humidity_2m") && current.containsKey("surface_pressure")) {
+        weatherTemperature = current["temperature_2m"];
+        weatherHumidity    = current["relative_humidity_2m"];
+        weatherPressure    = current["surface_pressure"];
+        weatherAvailable   = true;
+        Serial.print("Weather (API): ");
+        Serial.print(weatherTemperature);
+        Serial.print("°C, ");
+        Serial.print(weatherHumidity);
+        Serial.print(" %, ");
+        Serial.print(weatherPressure);
+        Serial.println(" mbar");
+      } else {
+        Serial.println("[WEATHER] Could not parse weather response.");
       }
     } else {
-      Serial.println("[BME] Temperature/Humidity/Pressure Sensor (BME280) is offline.");
-      initBME();
+      Serial.print("[WEATHER] Request failed, HTTP code: ");
+      Serial.println(code);
     }
+    http.end();
+  } else {
+    Serial.println("[WEATHER] Could not start HTTP request.");
   }
+}
+
+// Corrects PM concentrations using weather data. Humidity: removes hygroscopic particle growth (kappa-Kohler, kappa=0.4).
+// Temperature/pressure: normalizes ambient concentration to reference conditions (20°C, 1013.25 mbar).
+float pmCorrectionFactor() {
+  if (!weatherAvailable) return 1.0;
+  float rh = constrain(weatherHumidity, 0.0, 95.0) / 100.0;
+  float humidityFactor = 1.0 / (1.0 + (0.4 / 1.65) / (rh > 0.0 ? (1.0 / rh - 1.0) : 1e6));
+  float tempK = weatherTemperature + 273.15;
+  float normalizationFactor = (1013.25 / weatherPressure) * (tempK / 293.15);
+  return humidityFactor * normalizationFactor;
 }
 
 void pmsPower(bool state) { // Controls sleep state of PMS sensor
@@ -442,8 +448,6 @@ void publishDiagnosticData() { // Publishes diagnostic data to AllThingsTalk
       firmwareJson["value"] = firmwareVersion;
       JsonObject wifiJson = doc.createNestedObject(WIFI_SIGNAL_ASSET);
       wifiJson["value"] = wifiSignal();
-      JsonObject tempOffsetJson = doc.createNestedObject(TEMP_OFFSET_ASSET);
-      tempOffsetJson["value"] = bmeTemperatureOffset;
       serializeJson(doc, JSONmessageBuffer);
     
       char topic[256];
@@ -469,15 +473,17 @@ int readIntervalSeconds() {
   return result;
 }
 
-void restoreData() { // Restores AllThingsTalk credentials from EEPROM as well as temperature offset data
+void restoreData() { // Restores AllThingsTalk credentials from EEPROM as well as device coordinates
   char okCreds[2+1];
-  char okOffset[2+1];
+  char okLocation[2+1];
+  const uint16_t locStart = EEPROM_attStartAddress+sizeof(deviceId)+sizeof(deviceToken)+sizeof(okCreds);
   EEPROM.begin(EEPROMsize);
   EEPROM.get(EEPROM_attStartAddress, deviceId);
   EEPROM.get(EEPROM_attStartAddress+sizeof(deviceId), deviceToken);
   EEPROM.get(EEPROM_attStartAddress+sizeof(deviceId)+sizeof(deviceToken), okCreds);
-  EEPROM.get(EEPROM_attStartAddress+sizeof(deviceId)+sizeof(deviceToken)+sizeof(okCreds), bmeTemperatureOffsetChar);
-  EEPROM.get(EEPROM_attStartAddress+sizeof(deviceId)+sizeof(deviceToken)+sizeof(okCreds)+sizeof(bmeTemperatureOffsetChar), okOffset);
+  EEPROM.get(locStart, locationLatitudeChar);
+  EEPROM.get(locStart+sizeof(locationLatitudeChar), locationLongitudeChar);
+  EEPROM.get(locStart+sizeof(locationLatitudeChar)+sizeof(locationLongitudeChar), okLocation);
   EEPROM.end();
   if (String(okCreds) != String("OK")) {
     deviceId[0] = 0;
@@ -486,31 +492,30 @@ void restoreData() { // Restores AllThingsTalk credentials from EEPROM as well a
   } else {
     Serial.print("[MEMORY] AllThingsTalk Device ID: ");
     Serial.println(deviceId);
-//    portalDeviceID.setValue(deviceId, sizeof(deviceId)); // Set WiFi Configuration Portal to show real value
-//    Serial.print("[MEMORY] AllThingsTalk Device Token: ");
-//    Serial.println(deviceToken);
-//    portalDeviceToken.setValue(deviceToken, sizeof(deviceToken)); // Set WiFi Configuration Portal to show real value
   }
-  if (String(okOffset) != String("OK")) {
-    Serial.print("[MEMORY] Temperature Offset: Nothing in Memory. Using default: ");
-    Serial.println(bmeTemperatureOffset);
-    portalTemperatureOffset.setValue(bmeTemperatureOffsetChar, sizeof(bmeTemperatureOffsetChar));
+  if (String(okLocation) != String("OK")) {
+    locationLatitudeChar[0] = 0;
+    locationLongitudeChar[0] = 0;
+    Serial.println("[MEMORY] Location: Nothing in Memory");
   } else {
-    bmeTemperatureOffset = atof(bmeTemperatureOffsetChar); // Store the char that was in memory as a double (lazy)
-    portalTemperatureOffset.setValue(bmeTemperatureOffsetChar, sizeof(bmeTemperatureOffsetChar)); // Update the value on WiFi Configuration Portal
-    Serial.print("[MEMORY] Temperature Offset: ");
-    Serial.print(bmeTemperatureOffsetChar);
-    Serial.print("°C (Float: ");
-    Serial.print(bmeTemperatureOffset);
-    Serial.println("°C)");
+    locationLatitudeChar[sizeof(locationLatitudeChar)-1] = 0;
+    locationLongitudeChar[sizeof(locationLongitudeChar)-1] = 0;
+    locationLatitude = atof(locationLatitudeChar);
+    locationLongitude = atof(locationLongitudeChar);
+    Serial.print("[MEMORY] Location: ");
+    Serial.print(locationLatitudeChar);
+    Serial.print(", ");
+    Serial.println(locationLongitudeChar);
   }
+  portalLatitude.setValue(locationLatitudeChar, sizeof(locationLatitudeChar));
+  portalLongitude.setValue(locationLongitudeChar, sizeof(locationLongitudeChar));
 }
 
 void saveData() { // Saves new ATT credentials in memory and connects to AllThingsTalk
   Serial.println("[MEMORY] Saving data in persistent memory...");
   bool deviceIdCanBeSaved = false;
   bool deviceTokenCanBeSaved = false;
-  bool tempOffsetCanBeSaved = false;
+  bool locationCanBeSaved = false;
 
   if (sizeof(portalDeviceID.getValue()) >= sizeof(deviceId)) {
     Serial.print("[MEMORY] Won't save Device ID '");
@@ -546,46 +551,36 @@ void saveData() { // Saves new ATT credentials in memory and connects to AllThin
     deviceTokenCanBeSaved = true;
   }
 
-  if (sizeof(portalTemperatureOffset.getValue()) >= sizeof(bmeTemperatureOffsetChar)) {
-    Serial.print("[MEMORY] Won't save Temperature Offset '");
-    Serial.print(portalTemperatureOffset.getValue());
-    Serial.println("' because it's too long.");
-  } else if (String(portalTemperatureOffset.getValue()) == String(bmeTemperatureOffsetChar)) {
-    Serial.println("[MEMORY] Won't save Temperature Offset because it's the same as current value.");
-  } else if (!isNumber(portalTemperatureOffset.getValue())) {
-    Serial.print("[MEMORY] Won't save Temperature Offset '");
-    Serial.print(portalTemperatureOffset.getValue());
-    Serial.println("' because it's not a number.");
-  } else if (atof(portalTemperatureOffset.getValue()) > bmeTemperatureOffsetMax) {
-    Serial.print("[MEMORY] Won't save Temperature Offset '");
-    Serial.print(portalTemperatureOffset.getValue());
-    Serial.print("' because it's above the maximum of ");
-    Serial.println(bmeTemperatureOffsetMax);
-  } else if (atof(portalTemperatureOffset.getValue()) < bmeTemperatureOffsetMin) {
-    Serial.print("[MEMORY] Won't save Temperature Offset '");
-    Serial.print(portalTemperatureOffset.getValue());
-    Serial.print("' because it's below the minimum of ");
-    Serial.println(bmeTemperatureOffsetMin);
-  } else if (String(portalTemperatureOffset.getValue()) == "") {
-    Serial.println("[MEMORY] Won't save Temperature Offset because it's empty.");
+  const char* newLat = portalLatitude.getValue();
+  const char* newLon = portalLongitude.getValue();
+  if (String(newLat) == "" || String(newLon) == "") {
+    Serial.println("[MEMORY] Won't save Location because Latitude or Longitude is empty.");
+  } else if (strlen(newLat) >= sizeof(locationLatitudeChar) || strlen(newLon) >= sizeof(locationLongitudeChar)) {
+    Serial.println("[MEMORY] Won't save Location because it's too long.");
+  } else if (!isNumber(newLat) || !isNumber(newLon)) {
+    Serial.println("[MEMORY] Won't save Location because Latitude/Longitude is not a number.");
+  } else if (atof(newLat) < -90 || atof(newLat) > 90 || atof(newLon) < -180 || atof(newLon) > 180) {
+    Serial.println("[MEMORY] Won't save Location because it's out of range (Latitude -90..90, Longitude -180..180).");
+  } else if (String(newLat) == String(locationLatitudeChar) && String(newLon) == String(locationLongitudeChar)) {
+    Serial.println("[MEMORY] Won't save Location because it's the same as current value.");
   } else {
-    sprintf(bmeTemperatureOffsetChar, "%s", portalTemperatureOffset.getValue()); // Convert const char* to char array for saving in memory
-    portalTemperatureOffset.setValue(bmeTemperatureOffsetChar, sizeof(bmeTemperatureOffsetChar)); // Set WiFi Configuration Portal to show the real value of offset
-    bmeTemperatureOffset = atof(bmeTemperatureOffsetChar); // Convert the entered value to double (even though the variable is a float - I know, I know...)
-    Serial.print("[MEMORY] Saving Temperature Offset: ");
-    Serial.print(bmeTemperatureOffsetChar);
-    Serial.print("°C (Float: ");
-    Serial.print(bmeTemperatureOffset);
-    Serial.println("°C)");
-    // Reset average temperature and humidity values in case the offset was changed during device operation since already-existing averaging data would be wrong due to new temperature offset.
-    temp.reset();
-    hum.reset();
-    tempOffsetCanBeSaved = true;
+    snprintf(locationLatitudeChar, sizeof(locationLatitudeChar), "%s", newLat);
+    snprintf(locationLongitudeChar, sizeof(locationLongitudeChar), "%s", newLon);
+    locationLatitude = atof(locationLatitudeChar);
+    locationLongitude = atof(locationLongitudeChar);
+    Serial.print("[MEMORY] Saving Location: ");
+    Serial.print(locationLatitudeChar);
+    Serial.print(", ");
+    Serial.println(locationLongitudeChar);
+    weatherAvailable = false; // Force a fresh weather fetch for the new location
+    weatherAttempted = false;
+    locationCanBeSaved = true;
   }
 
-  portalTemperatureOffset.setValue(bmeTemperatureOffsetChar, sizeof(bmeTemperatureOffsetChar)); // Set WiFi Configuration Portal to show real value (in case user entered it wrong and it was disregarded)
-  
-  if (deviceIdCanBeSaved || deviceTokenCanBeSaved || tempOffsetCanBeSaved) {
+  portalLatitude.setValue(locationLatitudeChar, sizeof(locationLatitudeChar)); // Show real values (in case user entered them wrong and they were disregarded)
+  portalLongitude.setValue(locationLongitudeChar, sizeof(locationLongitudeChar));
+
+  if (deviceIdCanBeSaved || deviceTokenCanBeSaved || locationCanBeSaved) {
     char ok[2+1] = "OK";
     EEPROM.begin(EEPROMsize);
     if (deviceIdCanBeSaved || deviceTokenCanBeSaved) {
@@ -597,9 +592,11 @@ void saveData() { // Saves new ATT credentials in memory and connects to AllThin
       }
       EEPROM.put(EEPROM_attStartAddress+sizeof(deviceId)+sizeof(deviceToken), ok);
     }
-    if (tempOffsetCanBeSaved) {
-      EEPROM.put(EEPROM_attStartAddress+sizeof(deviceId)+sizeof(deviceToken)+sizeof(ok), bmeTemperatureOffsetChar);
-      EEPROM.put(EEPROM_attStartAddress+sizeof(deviceId)+sizeof(deviceToken)+sizeof(ok)+sizeof(bmeTemperatureOffsetChar), ok);
+    if (locationCanBeSaved) {
+      const uint16_t locStart = EEPROM_attStartAddress+sizeof(deviceId)+sizeof(deviceToken)+sizeof(ok);
+      EEPROM.put(locStart, locationLatitudeChar);
+      EEPROM.put(locStart+sizeof(locationLatitudeChar), locationLongitudeChar);
+      EEPROM.put(locStart+sizeof(locationLatitudeChar)+sizeof(locationLongitudeChar), ok);
     }
     if (EEPROM.commit()) {
       Serial.println("[MEMORY] Data saved.");
@@ -641,7 +638,7 @@ void factoryReset() { // Deletes WiFi and AllThingsTalk credentials and reboots 
   wm.resetSettings();
   ESP.eraseConfig();
   EEPROM.begin(EEPROMsize);
-  for (int i=EEPROM_attStartAddress; i <= sizeof(deviceId)+sizeof(deviceToken)+3+sizeof(bmeTemperatureOffsetChar)+3; i++) {
+  for (int i=EEPROM_attStartAddress; i <= sizeof(deviceId)+sizeof(deviceToken)+3+sizeof(locationLatitudeChar)+sizeof(locationLongitudeChar)+3; i++) {
     EEPROM.write(i, 0);
   }
   EEPROM.commit();
@@ -814,10 +811,6 @@ void initPMS() {
   pmsPower(true);
 }
 
-void initBME() {
-  bme.begin(0x76);
-}
-
 void generateID() {
   snprintf(klimerkoID, sizeof(klimerkoID), "%s%i", "KLIMERKO-", ESP.getChipId());
   Serial.print("[ID] Unique Klimerko ID: ");
@@ -926,7 +919,8 @@ void initWiFi() {
   wm.setDebugOutput(false);
   wm.addParameter(&portalDeviceID);
   wm.addParameter(&portalDeviceToken);
-  wm.addParameter(&portalTemperatureOffset);
+  wm.addParameter(&portalLatitude);
+  wm.addParameter(&portalLongitude);
   wm.addParameter(&portalDisplayFirmwareVersion);
   wm.addParameter(&portalDisplayCredits);
   wm.setSaveParamsCallback(saveData);
@@ -960,9 +954,6 @@ void initAvg() {
   pm1.begin();
   pm25.begin();
   pm10.begin();
-  temp.begin();
-  hum.begin();
-  pres.begin();
 }
 
 void initPins() {
@@ -990,7 +981,6 @@ void setup() {
   initAvg();
   initPins();
   initPMS();
-  initBME();
   generateID();
   restoreData();
   initWiFi();
