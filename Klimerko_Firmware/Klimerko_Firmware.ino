@@ -67,6 +67,8 @@ char*          PRESSURE_ASSET          = "pressure";
 char*          INTERVAL_ASSET          = "interval";
 char*          FIRMWARE_ASSET          = "firmware";
 char*          WIFI_SIGNAL_ASSET       = "wifi-signal";
+char*          LOCATION_ASSET          = "location";
+char*          PM_CORRECTION_ASSET     = "pm-correction";
 
 // -------------------------- BUTTON ------------------------------------------------------
 const int      buttonLongPressTime     = 15000; // (milliseconds) Everything above this is considered a long press
@@ -185,8 +187,8 @@ void readSensorData() {
 }
 
 void publishSensorData() {
-  char JSONmessageBuffer[512];
-  DynamicJsonDocument doc(512);
+  char JSONmessageBuffer[768];
+  DynamicJsonDocument doc(768);
   if (pmsSensorOnline) {
     JsonObject airQualityJson = doc.createNestedObject(AQ_ASSET);
     airQualityJson["value"] = airQuality;
@@ -209,6 +211,9 @@ void publishSensorData() {
   } else {
     Serial.println("[DATA] Won't send Temperature/Humidity/Pressure because weather data is not available.");
   }
+  JsonObject correctionJson = doc.createNestedObject(PM_CORRECTION_ASSET);
+  correctionJson["value"] = pmCorrectionFactor();
+  addLocation(doc);
   JsonObject firmwareJson = doc.createNestedObject(FIRMWARE_ASSET);
   firmwareJson["value"] = firmwareVersion;
   JsonObject wifiJson = doc.createNestedObject(WIFI_SIGNAL_ASSET);
@@ -310,6 +315,14 @@ void readPMS() { // Function that reads data from the PMS7003
       initPMS();
     }
   }
+}
+
+void addLocation(JsonDocument& doc) { // Adds configured device coordinates as AllThingsTalk geolocation asset
+  if (isnan(locationLatitude) || isnan(locationLongitude)) return;
+  JsonObject locationJson = doc.createNestedObject(LOCATION_ASSET);
+  JsonObject value = locationJson.createNestedObject("value");
+  value["latitude"] = locationLatitude;
+  value["longitude"] = locationLongitude;
 }
 
 void readWeather() { // Fetches temperature, humidity and pressure for the configured coordinates from Open-Meteo
@@ -440,14 +453,15 @@ void changeInterval(int interval) { // Changes sensor data reporting interval
 void publishDiagnosticData() { // Publishes diagnostic data to AllThingsTalk
   if (!wifiConnectionLost) {
     if (!mqttConnectionLost) {
-      char JSONmessageBuffer[256];
-      DynamicJsonDocument doc(256);
+      char JSONmessageBuffer[384];
+      DynamicJsonDocument doc(384);
       JsonObject dataPublishIntervalJson = doc.createNestedObject(INTERVAL_ASSET);
       dataPublishIntervalJson["value"] = dataPublishInterval;
       JsonObject firmwareJson = doc.createNestedObject(FIRMWARE_ASSET);
       firmwareJson["value"] = firmwareVersion;
       JsonObject wifiJson = doc.createNestedObject(WIFI_SIGNAL_ASSET);
       wifiJson["value"] = wifiSignal();
+      addLocation(doc);
       serializeJson(doc, JSONmessageBuffer);
     
       char topic[256];
